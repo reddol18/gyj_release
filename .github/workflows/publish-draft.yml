@@ -1,0 +1,94 @@
+# 초안(draft)으로 올려 둔 OTA 판을 예약 시각에 공개한다 — reddol18/gyj_release 전용.
+#
+# 짝: game-agent 저장소의 `npm run release:bundle -- --draft`가 v<ver> 초안을 만들고
+#     (zip + version.json 첨부), 이 워크플로가 다음 평일 10:00 KST에
+#     `gh release edit v<ver> --draft=false --latest`로 공개한다.
+#     앱은 releases/latest/download/version.json 을 보므로 공개되기 전에는 보이지 않는다.
+#
+# 규칙
+#   · 태그가 v* 이고 version.json 첨부가 있는 초안이 **정확히 하나**일 때만 공개한다.
+#   · 0개면 아무것도 하지 않고 성공으로 끝난다(평일마다 돌기 때문이다).
+#   · 2개 이상이면 아무것도 공개하지 않고 실패로 끝난다(무엇을 낼지 사람이 정한다).
+#   · 공개 전에 그 초안의 version.json을 받아 version == 태그, url이 같은 태그를 가리킴,
+#     checksum(64자리 16진수) 있음을 확인한다. 어긋나면 공개하지 않고 실패.
+#
+# 주의
+#   · 예약(schedule) 워크플로는 **기본 브랜치(main)에 있어야** 돈다.
+#   · GitHub가 예약 실행을 몇 분~수십 분 늦게 돌릴 수 있다(정시 보장 없음).
+#   · 공개 저장소에 60일 동안 활동이 없으면 예약이 저절로 꺼질 수 있다
+#     (Actions 탭에서 다시 켠다).
+#   · 토큰은 저장소 기본 GITHUB_TOKEN만 쓴다(PAT 금지). 초안을 읽고 고치려면
+#     contents: write 가 필요하다.
+#   · 수동 실행: gh workflow run publish-draft.yml --repo reddol18/gyj_release
+
+name: publish-draft
+
+on:
+  schedule:
+    - cron: '0 1 * * 2-4' # UTC 01:00 화~목 = KST 10:00 화~목
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-draft
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 초안 하나를 확인하고 공개
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 초안 가운데 태그가 v* 이고 version.json 첨부가 있는 것의 태그.
+          drafts="$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft) | select(.tag_name | startswith("v")) | select([.assets[].name] | index("version.json")) | .tag_name')"
+          count="$(printf '%s\n' "$drafts" | sed '/^$/d' | wc -l | tr -d ' ')"
+          echo "공개 후보 초안: $count 개"
+          if [ "$count" -eq 0 ]; then
+            echo "공개할 초안이 없습니다 — 아무것도 하지 않습니다."
+            exit 0
+          fi
+          if [ "$count" -gt 1 ]; then
+            echo "::error::v* 초안이 $count 개입니다(하나만 있어야 공개합니다):"
+            printf '%s\n' "$drafts"
+            exit 1
+          fi
+          tag="$(printf '%s\n' "$drafts" | sed '/^$/d' | head -n1)"
+          echo "후보: $tag"
+
+          # 초안의 version.json을 받는다(초안 첨부는 인증해야 받을 수 있다 — gh가 토큰을 쓴다).
+          work="$(mktemp -d)"
+          gh release download "$tag" --repo "$REPO" --pattern version.json --dir "$work"
+          manifest="$work/version.json"
+
+          version="$(jq -r '.version // empty' "$manifest")"
+          url="$(jq -r '.url // empty' "$manifest")"
+          checksum="$(jq -r '.checksum // empty' "$manifest")"
+          echo "version.json: version=$version url=$url"
+
+          if [ "v$version" != "$tag" ]; then
+            echo "::error::version.json의 version($version)이 태그($tag)와 다릅니다 — 공개하지 않습니다."
+            exit 1
+          fi
+          case "$url" in
+            "https://github.com/$REPO/releases/download/$tag/"*) ;;
+            *)
+              echo "::error::version.json의 url이 같은 태그($tag)를 가리키지 않습니다: $url"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$checksum" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::version.json에 checksum(sha256 소문자 16진수)이 없습니다 — 공개하지 않습니다."
+            exit 1
+          fi
+
+          gh release edit "$tag" --repo "$REPO" --draft=false --latest
+          echo "공개했습니다: https://github.com/$REPO/releases/tag/$tag"
